@@ -2,17 +2,21 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 //  XAUUSD Adaptive Multi-Style Strategy
 //  Scalping / Intraday / Swing presets + manual override
-//  • Non-repainting HTF + DXY requests ([1] offset, lookahead_off)
+//  • Non-repainting HTF (expr[1] + lookahead_on) and staleness-checked DXY
 //  • All signals evaluated on confirmed bars only
+//  • SL / TP1 anchored to the actual fill price; cost-aware position sizing
 //  • Fixed-fractional sizing, 1.5R scale-out, BE + ATR trailing runner
 //  • Daily equity circuit breaker, EOD auto-close, webhook JSON alerts
 // ═══════════════════════════════════════════════════════════════════════════════
 strategy("XAUUSD Adaptive Multi-Style Strategy", shorttitle = "XAU Adaptive", overlay = true,
      initial_capital = 10000, currency = currency.USD,
      default_qty_type = strategy.fixed, default_qty_value = 1, pyramiding = 0,
-     commission_type = strategy.commission.cash_per_contract, commission_value = 3.5,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.035,
      slippage = 2, calc_on_every_tick = false, process_orders_on_close = false,
      fill_orders_on_standard_ohlc = true, margin_long = 5, margin_short = 5)
+// Execution-cost note: XAUUSD CFD symbols (PU Prime, OANDA, ...) count quantity in ounces.
+// commission_value 0.035 per ounce per side = $3.50 per 100-oz lot per side. If you change the
+// commission or slippage in the Properties tab, change the matching "Sizing" inputs below too.
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const string M_SCALP  = "Scalping (1m-5m)"
@@ -39,6 +43,8 @@ int    htfEmaLen  = input.int(50, "HTF EMA Length", minval = 5, group = G_FILT)
 bool   useDxy     = input.bool(true, "DXY Inverse-Correlation Filter", group = G_FILT)
 string dxySym     = input.symbol("TVC:DXY", "DXY Symbol", group = G_FILT)
 int    dxyEmaLen  = input.int(50, "DXY EMA Length", minval = 5, group = G_FILT)
+int    dxyStale   = input.int(3, "DXY Max Staleness (bars)", minval = 0, group = G_FILT,
+     tooltip = "Entries are blocked when the latest DXY bar is older than this many chart bars.")
 bool   useVol     = input.bool(true, "Volatility Gate", group = G_FILT)
 int    atrLen     = input.int(14, "ATR Length", minval = 1, group = G_FILT)
 int    atrSmaLen  = input.int(20, "ATR Baseline SMA Length", minval = 2, group = G_FILT)
@@ -51,6 +57,10 @@ float  dailyLoss  = input.float(3.0, "Daily Loss Circuit Breaker %", minval = 0.
 float  maxLev     = input.float(20, "Max Leverage Cap (notional / equity)", minval = 1, group = G_RISK)
 float  qtyStep    = input.float(0.01, "Quantity Step (rounding)", minval = 0.0001, group = G_RISK,
      tooltip = "Smallest tradable size in chart units. Spot CFDs (OANDA/FXCM): 1 unit = 1 oz. Futures (GC1!): use 1.")
+float  commLot    = input.float(3.5, "Sizing: Commission per Lot per Side ($)", minval = 0, step = 0.5, group = G_RISK,
+     tooltip = "Must match the strategy commission. Used so a full stop-loss costs ~1R including fees.")
+float  lotUnits   = input.float(100, "Sizing: Units per Lot", minval = 1, group = G_RISK)
+int    slipTicks  = input.int(2, "Sizing: Slippage (ticks, match Properties)", minval = 0, group = G_RISK)
 int    eodHour    = input.int(20, "Auto-Close Hour (UTC)", minval = 0, maxval = 23, inline = "eod", group = G_RISK)
 int    eodMinute  = input.int(30, "Minute", minval = 0, maxval = 59, inline = "eod", group = G_RISK)
 
@@ -98,20 +108,26 @@ string sessStr     = isScalp ? "1200-1600:1234567" : isIntra ? "0700-1600:123456
 bool   autoCloseOn = isScalp or isIntra or (isCustom and cAutoClose)
 bool   weekendOn   = isSwing or (isCustom and cWeekend)
 
-// HTF must be above the chart TF; otherwise step up to D / W automatically
-int    chartSec = timeframe.in_seconds(timeframe.period)
-string htfTf    = timeframe.in_seconds(htfRaw) > chartSec ? htfRaw : chartSec < 86400 ? "D" : "W"
+// HTF must be above the chart TF; otherwise step up to D, then W, then M
+int    chartSec   = timeframe.in_seconds(timeframe.period)
+string htfTf      = timeframe.in_seconds(htfRaw) > chartSec ? htfRaw : chartSec < 86400 ? "D" : chartSec < 604800 ? "W" : "M"
+bool   htfStepped = htfTf != htfRaw
 
 // ─── Non-Repainting External Data ─────────────────────────────────────────────
-[htfClose, htfEma] = request.security(syminfo.tickerid, htfTf, [close[1], ta.ema(close, htfEmaLen)[1]], lookahead = barmerge.lookahead_off)
-[dxyClose, dxyEma] = request.security(dxySym, timeframe.period, [close[1], ta.ema(close, dxyEmaLen)[1]], lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+// HTF: expr[1] + lookahead_on returns the LAST COMPLETED HTF bar on both historical and realtime bars.
+// (expr[1] + lookahead_off lags one extra HTF bar on history but not in realtime, so the backtest
+//  would not match live behaviour.)
+[htfClose, htfEma] = request.security(syminfo.tickerid, htfTf, [close[1], ta.ema(close, htfEmaLen)[1]], lookahead = barmerge.lookahead_on)
+// DXY on the chart timeframe: previous DXY bar plus its open time for a staleness check.
+[dxyClose, dxyEma, dxyTime] = request.security(dxySym, timeframe.period, [close[1], ta.ema(close, dxyEmaLen)[1], time[1]], lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
 
 bool htfBull    = not na(htfEma) and htfClose > htfEma
 bool htfBear    = not na(htfEma) and htfClose < htfEma
 bool htfLongOk  = not useHtf or htfBull
 bool htfShortOk = not useHtf or htfBear
 
-bool dxyValid   = not na(dxyClose) and not na(dxyEma)
+bool dxyFresh   = not na(dxyTime) and (time - dxyTime) <= (dxyStale + 1) * chartSec * 1000
+bool dxyValid   = dxyFresh and not na(dxyClose) and not na(dxyEma)
 bool dxyBear    = dxyValid and dxyClose < dxyEma
 bool dxyBull    = dxyValid and dxyClose > dxyEma
 bool dxyLongOk  = not useDxy or dxyBear
@@ -190,9 +206,14 @@ bool longSetup  = entryModel == E_PB ? longPB  : longBR
 bool shortSetup = entryModel == E_PB ? shortPB : shortBR
 
 // ─── Position Sizing (fixed fractional) ───────────────────────────────────────
-float stopDist = atr * slMult
-float riskCash = strategy.equity * riskPct / 100
-float rawQty   = stopDist > 0 ? riskCash / (stopDist * syminfo.pointvalue) : 0.0
+// Stop distance is rounded to whole ticks so the fill-anchored exits (loss/profit in ticks) match it.
+float stopDist  = math.round(atr * slMult / syminfo.mintick) * syminfo.mintick
+int   lossTicks = int(math.round(stopDist / syminfo.mintick))
+int   tp1Ticks  = int(math.round(tp1R * stopDist / syminfo.mintick))
+float riskCash  = strategy.equity * riskPct / 100
+// Loss per unit at the stop = stop distance + exit slippage + round-trip commission.
+float costUnit  = 2 * commLot / lotUnits + slipTicks * syminfo.mintick * syminfo.pointvalue
+float rawQty    = stopDist > 0 ? riskCash / (stopDist * syminfo.pointvalue + costUnit) : 0.0
 float levQty   = strategy.equity * maxLev / (close * syminfo.pointvalue)
 float calcQty  = math.floor(math.min(rawQty, levQty) / qtyStep) * qtyStep
 
@@ -240,10 +261,11 @@ if longSignal
     tp1Px      := tp
     runStop    := sl
     strategy.entry("Long", strategy.long, qty = calcQty, comment = "L " + modeTag, alert_message = f_json("buy", "long", calcQty, sl, tp))
-    strategy.exit("L-TP1", from_entry = "Long", qty_percent = tp1Pct, stop = sl, limit = tp, comment_profit = "TP1", comment_loss = "SL",
-      alert_profit = f_json("partial_close", "long", calcQty * tp1Pct / 100, sl, tp), alert_loss = f_json("close", "long", calcQty, sl, na))
-    strategy.exit("L-RUN", from_entry = "Long", stop = sl, comment_loss = "SL",
-      alert_loss = f_json("close", "long", calcQty, sl, na))
+    // loss / profit are in ticks FROM THE ACTUAL FILL PRICE, so a gap at the open cannot misplace them
+    strategy.exit("L-TP1", from_entry = "Long", qty_percent = tp1Pct, loss = lossTicks, profit = tp1Ticks, comment_profit = "TP1", comment_loss = "SL",
+      alert_profit = f_json("partial_close", "long", calcQty * tp1Pct / 100, sl, tp), alert_loss = f_json("close", "long", calcQty * tp1Pct / 100, sl, na))
+    strategy.exit("L-RUN", from_entry = "Long", loss = lossTicks, comment_loss = "SL",
+      alert_loss = f_json("close", "long", calcQty * (100 - tp1Pct) / 100, sl, na))
     bullLvl := na
 
 if shortSignal
@@ -256,10 +278,10 @@ if shortSignal
     tp1Px      := tp
     runStop    := sl
     strategy.entry("Short", strategy.short, qty = calcQty, comment = "S " + modeTag, alert_message = f_json("sell", "short", calcQty, sl, tp))
-    strategy.exit("S-TP1", from_entry = "Short", qty_percent = tp1Pct, stop = sl, limit = tp, comment_profit = "TP1", comment_loss = "SL",
-      alert_profit = f_json("partial_close", "short", calcQty * tp1Pct / 100, sl, tp), alert_loss = f_json("close", "short", calcQty, sl, na))
-    strategy.exit("S-RUN", from_entry = "Short", stop = sl, comment_loss = "SL",
-      alert_loss = f_json("close", "short", calcQty, sl, na))
+    strategy.exit("S-TP1", from_entry = "Short", qty_percent = tp1Pct, loss = lossTicks, profit = tp1Ticks, comment_profit = "TP1", comment_loss = "SL",
+      alert_profit = f_json("partial_close", "short", calcQty * tp1Pct / 100, sl, tp), alert_loss = f_json("close", "short", calcQty * tp1Pct / 100, sl, na))
+    strategy.exit("S-RUN", from_entry = "Short", loss = lossTicks, comment_loss = "SL",
+      alert_loss = f_json("close", "short", calcQty * (100 - tp1Pct) / 100, sl, na))
     bearLvl := na
 
 // ─── Trade Management: scale-out, breakeven, ATR trail ────────────────────────
@@ -283,9 +305,9 @@ if barstate.isconfirmed and strategy.position_size > 0
     else
         runStop := slPx
         strategy.exit("L-TP1", from_entry = "Long", qty_percent = tp1Pct, stop = slPx, limit = tp1Px, comment_profit = "TP1", comment_loss = "SL",
-          alert_profit = f_json("partial_close", "long", plannedQty * tp1Pct / 100, slPx, tp1Px), alert_loss = f_json("close", "long", plannedQty, slPx, na))
+          alert_profit = f_json("partial_close", "long", plannedQty * tp1Pct / 100, slPx, tp1Px), alert_loss = f_json("close", "long", plannedQty * tp1Pct / 100, slPx, na))
     strategy.exit("L-RUN", from_entry = "Long", stop = runStop, comment_loss = tp1Hit ? "BE/Trail" : "SL",
-      alert_loss = f_json("close", "long", strategy.position_size, runStop, na))
+      alert_loss = f_json("close", "long", tp1Hit ? strategy.position_size : plannedQty * (100 - tp1Pct) / 100, runStop, na))
     if modAlerts and tp1Hit and runStop != prevStop
         alert(f_json(wasTp1 ? "modify_sl" : "move_sl_be", "long", strategy.position_size, runStop, na), alert.freq_once_per_bar_close)
 
@@ -306,9 +328,9 @@ if barstate.isconfirmed and strategy.position_size < 0
     else
         runStop := slPx
         strategy.exit("S-TP1", from_entry = "Short", qty_percent = tp1Pct, stop = slPx, limit = tp1Px, comment_profit = "TP1", comment_loss = "SL",
-          alert_profit = f_json("partial_close", "short", plannedQty * tp1Pct / 100, slPx, tp1Px), alert_loss = f_json("close", "short", plannedQty, slPx, na))
+          alert_profit = f_json("partial_close", "short", plannedQty * tp1Pct / 100, slPx, tp1Px), alert_loss = f_json("close", "short", plannedQty * tp1Pct / 100, slPx, na))
     strategy.exit("S-RUN", from_entry = "Short", stop = runStop, comment_loss = tp1Hit ? "BE/Trail" : "SL",
-      alert_loss = f_json("close", "short", math.abs(strategy.position_size), runStop, na))
+      alert_loss = f_json("close", "short", tp1Hit ? math.abs(strategy.position_size) : plannedQty * (100 - tp1Pct) / 100, runStop, na))
     if modAlerts and tp1Hit and runStop != prevStop
         alert(f_json(wasTp1 ? "modify_sl" : "move_sl_be", "short", math.abs(strategy.position_size), runStop, na), alert.freq_once_per_bar_close)
 
@@ -336,7 +358,7 @@ plotshape(longSignal, "Long Signal", shape.triangleup, location.belowbar, color.
 plotshape(shortSignal, "Short Signal", shape.triangledown, location.abovebar, color.new(#F23645, 0), size = size.small)
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
-var table dash = table.new(position.top_right, 2, 8, bgcolor = color.new(#131722, 8), frame_color = color.new(#363A45, 0), frame_width = 1, border_color = color.new(#2A2E39, 0), border_width = 1)
+var table dash = table.new(position.top_right, 2, 9, bgcolor = color.new(#131722, 8), frame_color = color.new(#363A45, 0), frame_width = 1, border_color = color.new(#2A2E39, 0), border_width = 1)
 
 f_row(int r, string k, string v, color vc) =>
     table.cell(dash, 0, r, k, text_color = color.new(#B2B5BE, 0), text_size = size.small, text_halign = text.align.left)
@@ -349,7 +371,7 @@ if showDash and barstate.islast
     color cWarn = color.new(#FF9800, 0)
 
     string htfTxt = htfBull ? "Bullish" : htfBear ? "Bearish" : "N/A"
-    string dxyTxt = not useDxy ? "Disabled" : not dxyValid ? "No data" : dxyBear ? "USD weak → Longs" : dxyBull ? "USD strong → Shorts" : "Neutral"
+    string dxyTxt = not useDxy ? "Disabled" : not dxyFresh ? "Stale / no data" : not dxyValid ? "No data" : dxyBear ? "USD weak → Longs" : dxyBull ? "USD strong → Shorts" : "Neutral"
     color  dxyCol = not useDxy or not dxyValid ? cNeu : dxyBear ? cUp : cDn
     string posTxt = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
     posTxt := inPos and tp1Hit ? posTxt + " (TP1 ✓, runner)" : posTxt
@@ -362,3 +384,5 @@ if showDash and barstate.islast
     f_row(5, "Risk / Trade", "$" + str.tostring(riskCash, "0.00") + " (" + str.tostring(riskPct, "0.##") + "%)", cNeu)
     f_row(6, "Daily P&L", str.tostring(dailyPnlPct, "0.00") + "%" + (halted ? "  HALTED" : ""), halted ? cDn : dailyPnlPct >= 0 ? cUp : cDn)
     f_row(7, "Position", posTxt, strategy.position_size > 0 ? cUp : strategy.position_size < 0 ? cDn : cNeu)
+    string warn = syminfo.pointvalue != 1 ? "Point value != 1: review commission" : htfStepped ? "HTF stepped up to " + htfTf : useDxy and not dxyFresh ? "DXY stale - entries blocked" : "None"
+    f_row(8, "Warnings", warn, warn == "None" ? cNeu : cWarn)
