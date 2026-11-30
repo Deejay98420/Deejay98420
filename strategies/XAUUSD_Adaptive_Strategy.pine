@@ -1,0 +1,364 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════════
+//  XAUUSD Adaptive Multi-Style Strategy
+//  Scalping / Intraday / Swing presets + manual override
+//  • Non-repainting HTF + DXY requests ([1] offset, lookahead_off)
+//  • All signals evaluated on confirmed bars only
+//  • Fixed-fractional sizing, 1.5R scale-out, BE + ATR trailing runner
+//  • Daily equity circuit breaker, EOD auto-close, webhook JSON alerts
+// ═══════════════════════════════════════════════════════════════════════════════
+strategy("XAUUSD Adaptive Multi-Style Strategy", shorttitle = "XAU Adaptive", overlay = true,
+     initial_capital = 10000, currency = currency.USD,
+     default_qty_type = strategy.fixed, default_qty_value = 1, pyramiding = 0,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 3.5,
+     slippage = 2, calc_on_every_tick = false, process_orders_on_close = false,
+     fill_orders_on_standard_ohlc = true, margin_long = 5, margin_short = 5)
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const string M_SCALP  = "Scalping (1m-5m)"
+const string M_INTRA  = "Intraday (15m)"
+const string M_SWING  = "Swing (1H+)"
+const string M_CUSTOM = "Custom (Manual Override)"
+const string E_PB     = "EMA Pullback"
+const string E_BR     = "Breakout & Retest"
+
+const string G_MODE = "1. Trading Style"
+const string G_FILT = "2. Confluence Filters"
+const string G_RISK = "3. Risk & Trade Management"
+const string G_CUST = "4. Custom Mode Parameters (only used when 'Custom' is selected)"
+const string G_STRC = "5. Structure (Breakout & Retest model)"
+const string G_VIS  = "6. Visuals & Alerts"
+const string G_BT   = "7. Backtest Window"
+
+// ─── Inputs ───────────────────────────────────────────────────────────────────
+string styleIn = input.string(M_INTRA, "Trading Style", options = [M_SCALP, M_INTRA, M_SWING, M_CUSTOM], group = G_MODE,
+     tooltip = "Scalping: 21/50 EMA pullback, 15m HTF, 1.2xATR SL, 12:00-16:00 UTC.\nIntraday: 50/200 EMA pullback, 1H HTF, 1.5xATR SL, 07:00-16:00 UTC, EOD close.\nSwing: 50/200 breakout & retest, 4H HTF, 2.2xATR SL, holds overnight.\nCustom: uses section 4 parameters.")
+
+bool   useHtf     = input.bool(true, "HTF Trend Filter", group = G_FILT)
+int    htfEmaLen  = input.int(50, "HTF EMA Length", minval = 5, group = G_FILT)
+bool   useDxy     = input.bool(true, "DXY Inverse-Correlation Filter", group = G_FILT)
+string dxySym     = input.symbol("TVC:DXY", "DXY Symbol", group = G_FILT)
+int    dxyEmaLen  = input.int(50, "DXY EMA Length", minval = 5, group = G_FILT)
+bool   useVol     = input.bool(true, "Volatility Gate", group = G_FILT)
+int    atrLen     = input.int(14, "ATR Length", minval = 1, group = G_FILT)
+int    atrSmaLen  = input.int(20, "ATR Baseline SMA Length", minval = 2, group = G_FILT)
+float  volCapMult = input.float(2.5, "News-Spike Cap (x ATR baseline)", minval = 1.1, step = 0.1, group = G_FILT)
+
+float  riskPct    = input.float(1.0, "Risk % of Equity per Trade", minval = 0.05, maxval = 10, step = 0.05, group = G_RISK)
+float  tp1R       = input.float(1.5, "TP1 Target (R multiple)", minval = 0.5, step = 0.1, group = G_RISK)
+float  tp1Pct     = input.float(50, "TP1 Scale-Out %", minval = 10, maxval = 90, step = 5, group = G_RISK)
+float  dailyLoss  = input.float(3.0, "Daily Loss Circuit Breaker %", minval = 0.5, step = 0.5, group = G_RISK)
+float  maxLev     = input.float(20, "Max Leverage Cap (notional / equity)", minval = 1, group = G_RISK)
+float  qtyStep    = input.float(0.01, "Quantity Step (rounding)", minval = 0.0001, group = G_RISK,
+     tooltip = "Smallest tradable size in chart units. Spot CFDs (OANDA/FXCM): 1 unit = 1 oz. Futures (GC1!): use 1.")
+int    eodHour    = input.int(20, "Auto-Close Hour (UTC)", minval = 0, maxval = 23, inline = "eod", group = G_RISK)
+int    eodMinute  = input.int(30, "Minute", minval = 0, maxval = 59, inline = "eod", group = G_RISK)
+
+int    cFast      = input.int(50, "Fast EMA", minval = 2, group = G_CUST)
+int    cSlow      = input.int(200, "Slow EMA", minval = 3, group = G_CUST)
+string cHtf       = input.timeframe("60", "HTF Timeframe", group = G_CUST)
+float  cSl        = input.float(1.5, "Stop-Loss (x ATR)", minval = 0.3, step = 0.1, group = G_CUST)
+float  cTrail     = input.float(2.0, "Runner Trail (x ATR)", minval = 0.3, step = 0.1, group = G_CUST)
+string cModel     = input.string(E_PB, "Entry Model", options = [E_PB, E_BR], group = G_CUST)
+bool   cUseSess   = input.bool(true, "Restrict Entries to Session", group = G_CUST)
+string cSess      = input.session("0700-1600", "Entry Session (UTC)", group = G_CUST)
+bool   cAutoClose = input.bool(true, "Auto-Close at EOD Time", group = G_CUST)
+bool   cWeekend   = input.bool(true, "Block Entries Around Weekend Close", group = G_CUST)
+
+int    structLen  = input.int(20, "Breakout Lookback (bars)", minval = 5, group = G_STRC)
+int    retestBars = input.int(10, "Retest Window (bars)", minval = 1, group = G_STRC)
+float  retestTol  = input.float(0.3, "Retest Tolerance (x ATR)", minval = 0, step = 0.05, group = G_STRC)
+float  invalidAtr = input.float(0.75, "Invalidation Beyond Level (x ATR)", minval = 0.1, step = 0.05, group = G_STRC)
+
+bool   showDash   = input.bool(true, "Show Dashboard", group = G_VIS)
+bool   showEmas   = input.bool(true, "Show EMAs", group = G_VIS)
+bool   showSess   = input.bool(true, "Shade Active Session", group = G_VIS)
+bool   showLevels = input.bool(true, "Show SL / TP1 / BE Lines", group = G_VIS)
+bool   modAlerts  = input.bool(true, "Send SL-Modify alert() Messages", group = G_VIS,
+     tooltip = "Fires alert() JSON when the runner stop moves to BE or trails. Select 'Order fills and alert() function calls' in the alert dialog.")
+
+int    startDate  = input.time(timestamp("01 Jan 2018 00:00 +0000"), "Start Date", group = G_BT)
+int    endDate    = input.time(timestamp("31 Dec 2099 00:00 +0000"), "End Date", group = G_BT)
+
+// ─── Mode Resolution ──────────────────────────────────────────────────────────
+bool   isScalp  = styleIn == M_SCALP
+bool   isIntra  = styleIn == M_INTRA
+bool   isSwing  = styleIn == M_SWING
+bool   isCustom = styleIn == M_CUSTOM
+
+string modeTag     = isScalp ? "SCALP" : isIntra ? "INTRADAY" : isSwing ? "SWING" : "CUSTOM"
+int    fastLen     = isScalp ? 21  : isCustom ? cFast : 50
+int    slowLen     = isScalp ? 50  : isCustom ? cSlow : 200
+string htfRaw      = isScalp ? "15" : isIntra ? "60" : isSwing ? "240" : cHtf
+float  slMult      = isScalp ? 1.2 : isIntra ? 1.5 : isSwing ? 2.2 : cSl
+float  trailMult   = isScalp ? 1.5 : isIntra ? 2.0 : isSwing ? 2.5 : cTrail
+string entryModel  = isSwing ? E_BR : isCustom ? cModel : E_PB
+bool   useSess     = isScalp or isIntra or (isCustom and cUseSess)
+string sessStr     = isScalp ? "1200-1600:1234567" : isIntra ? "0700-1600:1234567" : cSess + ":1234567"
+bool   autoCloseOn = isScalp or isIntra or (isCustom and cAutoClose)
+bool   weekendOn   = isSwing or (isCustom and cWeekend)
+
+// HTF must be above the chart TF; otherwise step up to D / W automatically
+int    chartSec = timeframe.in_seconds(timeframe.period)
+string htfTf    = timeframe.in_seconds(htfRaw) > chartSec ? htfRaw : chartSec < 86400 ? "D" : "W"
+
+// ─── Non-Repainting External Data ─────────────────────────────────────────────
+[htfClose, htfEma] = request.security(syminfo.tickerid, htfTf, [close[1], ta.ema(close, htfEmaLen)[1]], lookahead = barmerge.lookahead_off)
+[dxyClose, dxyEma] = request.security(dxySym, timeframe.period, [close[1], ta.ema(close, dxyEmaLen)[1]], lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+
+bool htfBull    = not na(htfEma) and htfClose > htfEma
+bool htfBear    = not na(htfEma) and htfClose < htfEma
+bool htfLongOk  = not useHtf or htfBull
+bool htfShortOk = not useHtf or htfBear
+
+bool dxyValid   = not na(dxyClose) and not na(dxyEma)
+bool dxyBear    = dxyValid and dxyClose < dxyEma
+bool dxyBull    = dxyValid and dxyClose > dxyEma
+bool dxyLongOk  = not useDxy or dxyBear
+bool dxyShortOk = not useDxy or dxyBull
+
+// ─── Volatility Gate ──────────────────────────────────────────────────────────
+float atr     = ta.atr(atrLen)
+float atrBase = ta.sma(atr, atrSmaLen)
+bool  volOk   = not useVol or (atr > atrBase and atr < volCapMult * atrBase)
+
+// ─── Time Filters (UTC) ───────────────────────────────────────────────────────
+int  utcMin        = hour(time, "UTC") * 60 + minute(time, "UTC")
+int  utcDow        = dayofweek(time, "UTC")
+bool inSession     = not na(time(timeframe.period, sessStr, "UTC"))
+bool weekendClosed = utcDow == dayofweek.saturday or (utcDow == dayofweek.sunday and utcMin < 23 * 60) or (utcDow == dayofweek.friday and utcMin >= 20 * 60)
+bool sessionOk     = useSess ? inSession : true
+bool weekendOk     = weekendOn ? not weekendClosed : true
+int  closeMinUtc   = hour(time_close, "UTC") * 60 + minute(time_close, "UTC")
+bool eodWindow     = autoCloseOn and closeMinUtc >= eodHour * 60 + eodMinute
+bool inDateRange   = time >= startDate and time <= endDate
+
+// ─── Daily Equity Circuit Breaker ─────────────────────────────────────────────
+int  utcDay    = dayofmonth(time, "UTC")
+bool newUtcDay = utcDay != nz(utcDay[1], -1)
+var float dayStartEq = strategy.initial_capital
+var bool  halted     = false
+if newUtcDay
+    dayStartEq := nz(strategy.equity[1], strategy.initial_capital)
+    halted     := false
+float dailyPnlPct = (strategy.equity - dayStartEq) / dayStartEq * 100
+if dailyPnlPct <= -dailyLoss
+    halted := true
+
+// ─── Core Setups ──────────────────────────────────────────────────────────────
+float emaFast = ta.ema(close, fastLen)
+float emaSlow = ta.ema(close, slowLen)
+
+// Model A: EMA crossover-regime pullback into the fast EMA
+bool trendUp = emaFast > emaSlow and close > emaSlow
+bool trendDn = emaFast < emaSlow and close < emaSlow
+bool longPB  = trendUp and low <= emaFast and close > emaFast and close > open
+bool shortPB = trendDn and high >= emaFast and close < emaFast and close < open
+
+// Model B: structure breakout of N-bar range, then retest of the broken level
+float rangeHi   = ta.highest(high, structLen)[1]
+float rangeLo   = ta.lowest(low, structLen)[1]
+bool  bullBreak = ta.crossover(close, rangeHi)
+bool  bearBreak = ta.crossunder(close, rangeLo)
+
+var float bullLvl = na
+var int   bullIdx = na
+var float bearLvl = na
+var int   bearIdx = na
+bool longBR  = false
+bool shortBR = false
+if barstate.isconfirmed
+    // expire or invalidate stale breakout levels
+    if not na(bullLvl) and (bar_index - bullIdx > retestBars or close < bullLvl - invalidAtr * atr)
+        bullLvl := na
+        bullIdx := na
+    if not na(bearLvl) and (bar_index - bearIdx > retestBars or close > bearLvl + invalidAtr * atr)
+        bearLvl := na
+        bearIdx := na
+    // retest: wick back into the level, close holding beyond it
+    longBR  := not na(bullLvl) and bar_index > bullIdx and emaFast > emaSlow and low <= bullLvl + retestTol * atr and close > bullLvl and close > open
+    shortBR := not na(bearLvl) and bar_index > bearIdx and emaFast < emaSlow and high >= bearLvl - retestTol * atr and close < bearLvl and close < open
+    // register fresh breakouts in the direction of the 50/200 structure
+    if bullBreak and emaFast > emaSlow
+        bullLvl := rangeHi
+        bullIdx := bar_index
+    if bearBreak and emaFast < emaSlow
+        bearLvl := rangeLo
+        bearIdx := bar_index
+
+bool longSetup  = entryModel == E_PB ? longPB  : longBR
+bool shortSetup = entryModel == E_PB ? shortPB : shortBR
+
+// ─── Position Sizing (fixed fractional) ───────────────────────────────────────
+float stopDist = atr * slMult
+float riskCash = strategy.equity * riskPct / 100
+float rawQty   = stopDist > 0 ? riskCash / (stopDist * syminfo.pointvalue) : 0.0
+float levQty   = strategy.equity * maxLev / (close * syminfo.pointvalue)
+float calcQty  = math.floor(math.min(rawQty, levQty) / qtyStep) * qtyStep
+
+// ─── Signals (confirmed bars only) ────────────────────────────────────────────
+bool flat        = strategy.position_size == 0
+bool baseOk      = barstate.isconfirmed and inDateRange and flat and not halted and volOk and sessionOk and weekendOk and not eodWindow and calcQty > 0
+bool longSignal  = baseOk and longSetup and htfLongOk and dxyLongOk
+bool shortSignal = baseOk and shortSetup and htfShortOk and dxyShortOk and not longSignal
+
+// ─── Webhook JSON Helpers ─────────────────────────────────────────────────────
+f_px(float v) =>
+    na(v) ? "null" : str.tostring(v, format.mintick)
+
+f_json(string action, string side, float qty, float sl, float tp) =>
+    '{"strategy":"XAU_ADAPTIVE","ticker":"' + syminfo.ticker + '","mode":"' + modeTag + '","action":"' + action +
+      '","side":"' + side + '","qty":' + (na(qty) ? "null" : str.tostring(qty, "#.####")) + ',"sl":' + f_px(sl) +
+      ',"tp":' + f_px(tp) + ',"time":"' + str.format_time(time_close, "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC") + '"}'
+
+// ─── Trade State ──────────────────────────────────────────────────────────────
+var float plannedQty = na
+var float sigStop    = na
+var float entryPx    = na
+var float slPx       = na
+var float tp1Px      = na
+var float runStop    = na
+var float extreme    = na
+var bool  tp1Hit     = false
+
+if barstate.isconfirmed and flat
+    tp1Hit  := false
+    entryPx := na
+    slPx    := na
+    tp1Px   := na
+    runStop := na
+    extreme := na
+
+// ─── Entries (exits pre-attached so the fill bar is protected) ────────────────
+if longSignal
+    float sl = close - stopDist
+    float tp = close + tp1R * stopDist
+    plannedQty := calcQty
+    sigStop    := stopDist
+    entryPx    := close
+    slPx       := sl
+    tp1Px      := tp
+    runStop    := sl
+    strategy.entry("Long", strategy.long, qty = calcQty, comment = "L " + modeTag, alert_message = f_json("buy", "long", calcQty, sl, tp))
+    strategy.exit("L-TP1", from_entry = "Long", qty_percent = tp1Pct, stop = sl, limit = tp, comment_profit = "TP1", comment_loss = "SL",
+      alert_profit = f_json("partial_close", "long", calcQty * tp1Pct / 100, sl, tp), alert_loss = f_json("close", "long", calcQty, sl, na))
+    strategy.exit("L-RUN", from_entry = "Long", stop = sl, comment_loss = "SL",
+      alert_loss = f_json("close", "long", calcQty, sl, na))
+    bullLvl := na
+
+if shortSignal
+    float sl = close + stopDist
+    float tp = close - tp1R * stopDist
+    plannedQty := calcQty
+    sigStop    := stopDist
+    entryPx    := close
+    slPx       := sl
+    tp1Px      := tp
+    runStop    := sl
+    strategy.entry("Short", strategy.short, qty = calcQty, comment = "S " + modeTag, alert_message = f_json("sell", "short", calcQty, sl, tp))
+    strategy.exit("S-TP1", from_entry = "Short", qty_percent = tp1Pct, stop = sl, limit = tp, comment_profit = "TP1", comment_loss = "SL",
+      alert_profit = f_json("partial_close", "short", calcQty * tp1Pct / 100, sl, tp), alert_loss = f_json("close", "short", calcQty, sl, na))
+    strategy.exit("S-RUN", from_entry = "Short", stop = sl, comment_loss = "SL",
+      alert_loss = f_json("close", "short", calcQty, sl, na))
+    bearLvl := na
+
+// ─── Trade Management: scale-out, breakeven, ATR trail ────────────────────────
+bool posOpened = strategy.position_size != 0 and nz(strategy.position_size[1]) == 0
+
+if barstate.isconfirmed and strategy.position_size > 0
+    if posOpened
+        // re-anchor levels to the actual fill price
+        entryPx := strategy.position_avg_price
+        slPx    := entryPx - sigStop
+        tp1Px   := entryPx + tp1R * sigStop
+        runStop := slPx
+        extreme := high
+    extreme := math.max(nz(extreme, high), high)
+    bool  wasTp1   = tp1Hit
+    float prevStop = runStop
+    tp1Hit := tp1Hit or strategy.position_size < plannedQty * 0.99
+    if tp1Hit
+        float trail = extreme - trailMult * atr
+        runStop := math.max(nz(runStop, slPx), entryPx, trail)
+    else
+        runStop := slPx
+        strategy.exit("L-TP1", from_entry = "Long", qty_percent = tp1Pct, stop = slPx, limit = tp1Px, comment_profit = "TP1", comment_loss = "SL",
+          alert_profit = f_json("partial_close", "long", plannedQty * tp1Pct / 100, slPx, tp1Px), alert_loss = f_json("close", "long", plannedQty, slPx, na))
+    strategy.exit("L-RUN", from_entry = "Long", stop = runStop, comment_loss = tp1Hit ? "BE/Trail" : "SL",
+      alert_loss = f_json("close", "long", strategy.position_size, runStop, na))
+    if modAlerts and tp1Hit and runStop != prevStop
+        alert(f_json(wasTp1 ? "modify_sl" : "move_sl_be", "long", strategy.position_size, runStop, na), alert.freq_once_per_bar_close)
+
+if barstate.isconfirmed and strategy.position_size < 0
+    if posOpened
+        entryPx := strategy.position_avg_price
+        slPx    := entryPx + sigStop
+        tp1Px   := entryPx - tp1R * sigStop
+        runStop := slPx
+        extreme := low
+    extreme := math.min(nz(extreme, low), low)
+    bool  wasTp1   = tp1Hit
+    float prevStop = runStop
+    tp1Hit := tp1Hit or math.abs(strategy.position_size) < plannedQty * 0.99
+    if tp1Hit
+        float trail = extreme + trailMult * atr
+        runStop := math.min(nz(runStop, slPx), entryPx, trail)
+    else
+        runStop := slPx
+        strategy.exit("S-TP1", from_entry = "Short", qty_percent = tp1Pct, stop = slPx, limit = tp1Px, comment_profit = "TP1", comment_loss = "SL",
+          alert_profit = f_json("partial_close", "short", plannedQty * tp1Pct / 100, slPx, tp1Px), alert_loss = f_json("close", "short", plannedQty, slPx, na))
+    strategy.exit("S-RUN", from_entry = "Short", stop = runStop, comment_loss = tp1Hit ? "BE/Trail" : "SL",
+      alert_loss = f_json("close", "short", math.abs(strategy.position_size), runStop, na))
+    if modAlerts and tp1Hit and runStop != prevStop
+        alert(f_json(wasTp1 ? "modify_sl" : "move_sl_be", "short", math.abs(strategy.position_size), runStop, na), alert.freq_once_per_bar_close)
+
+// ─── End-of-Day Auto-Close (Scalping / Intraday / Custom) ─────────────────────
+if barstate.isconfirmed and eodWindow and strategy.position_size != 0
+    strategy.close_all(comment = "EOD Close", alert_message = f_json("close_all", strategy.position_size > 0 ? "long" : "short", math.abs(strategy.position_size), na, na))
+
+// ─── Visuals ──────────────────────────────────────────────────────────────────
+bool inPos = strategy.position_size != 0
+
+plot(showEmas ? emaFast : na, "Fast EMA", color.new(#2962FF, 0), 2)
+plot(showEmas ? emaSlow : na, "Slow EMA", color.new(#FF6D00, 0), 2)
+plot(showEmas and useHtf ? htfEma : na, "HTF EMA", color.new(#9598A1, 20), 1, plot.style_stepline)
+plot(entryModel == E_BR ? bullLvl : na, "Bull Breakout Level", color.new(color.teal, 0), 1, plot.style_circles)
+plot(entryModel == E_BR ? bearLvl : na, "Bear Breakout Level", color.new(color.maroon, 0), 1, plot.style_circles)
+
+bgcolor(showSess and (useSess ? inSession : weekendOk) ? color.new(#00BCD4, 93) : na, title = "Active Session")
+bgcolor(halted ? color.new(color.red, 90) : na, title = "Circuit Breaker Active")
+
+plot(showLevels and inPos ? runStop : na, "Stop Loss", color.new(#F23645, 0), 2, plot.style_linebr)
+plot(showLevels and inPos and not tp1Hit ? tp1Px : na, "Take Profit 1", color.new(#089981, 0), 2, plot.style_linebr)
+plot(showLevels and inPos ? entryPx : na, "Breakeven", color.new(#B2B5BE, 0), 1, plot.style_linebr)
+
+plotshape(longSignal, "Long Signal", shape.triangleup, location.belowbar, color.new(#089981, 0), size = size.small)
+plotshape(shortSignal, "Short Signal", shape.triangledown, location.abovebar, color.new(#F23645, 0), size = size.small)
+
+// ─── Dashboard ────────────────────────────────────────────────────────────────
+var table dash = table.new(position.top_right, 2, 8, bgcolor = color.new(#131722, 8), frame_color = color.new(#363A45, 0), frame_width = 1, border_color = color.new(#2A2E39, 0), border_width = 1)
+
+f_row(int r, string k, string v, color vc) =>
+    table.cell(dash, 0, r, k, text_color = color.new(#B2B5BE, 0), text_size = size.small, text_halign = text.align.left)
+    table.cell(dash, 1, r, v, text_color = vc, text_size = size.small, text_halign = text.align.right)
+
+if showDash and barstate.islast
+    color cUp   = color.new(#089981, 0)
+    color cDn   = color.new(#F23645, 0)
+    color cNeu  = color.new(#D1D4DC, 0)
+    color cWarn = color.new(#FF9800, 0)
+
+    string htfTxt = htfBull ? "Bullish" : htfBear ? "Bearish" : "N/A"
+    string dxyTxt = not useDxy ? "Disabled" : not dxyValid ? "No data" : dxyBear ? "USD weak → Longs" : dxyBull ? "USD strong → Shorts" : "Neutral"
+    color  dxyCol = not useDxy or not dxyValid ? cNeu : dxyBear ? cUp : cDn
+    string posTxt = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
+    posTxt := inPos and tp1Hit ? posTxt + " (TP1 ✓, runner)" : posTxt
+
+    f_row(0, "XAUUSD ADAPTIVE", modeTag, cWarn)
+    f_row(1, "Trading Mode", styleIn, cNeu)
+    f_row(2, "HTF Trend (" + htfTf + ")", htfTxt, htfBull ? cUp : htfBear ? cDn : cNeu)
+    f_row(3, "DXY Alignment", dxyTxt, dxyCol)
+    f_row(4, "ATR Stop Dist", "$" + str.tostring(stopDist, "0.00") + " /oz (" + str.tostring(slMult, "0.0") + "x)", cNeu)
+    f_row(5, "Risk / Trade", "$" + str.tostring(riskCash, "0.00") + " (" + str.tostring(riskPct, "0.##") + "%)", cNeu)
+    f_row(6, "Daily P&L", str.tostring(dailyPnlPct, "0.00") + "%" + (halted ? "  HALTED" : ""), halted ? cDn : dailyPnlPct >= 0 ? cUp : cDn)
+    f_row(7, "Position", posTxt, strategy.position_size > 0 ? cUp : strategy.position_size < 0 ? cDn : cNeu)
